@@ -139,9 +139,10 @@ The sound and text scripts save the files to `<output>/files/` and the metadata 
 
 ## CLI Usage
 
-The CLI has three commands:
+The CLI has four commands:
 
 - `run` downloads a **random sample** of up to 100 files of any media type.
+- `download-files` downloads exactly the files you list by id.
 - `download-all` downloads every file in your part of the catalog from each matching audio/video collection.
 - `health` checks that the API is up.
 

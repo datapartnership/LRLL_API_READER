@@ -74,7 +74,6 @@ class DdplrllDatasetClient:
         limit: int | None = None,
         ids: list[str] | str | None = None,
         seed: str | None = None,
-        offset: int | None = None,
     ) -> dict:
         """Query ``/api/collections/query`` asynchronously and return the raw JSON dict.
 
@@ -99,10 +98,7 @@ class DdplrllDatasetClient:
         ids
             File ids (``@id`` values, max 100) to return exactly; a list or comma-separated string.
         seed
-            Makes the sample reproducible: the same seed and filters always give the same order.
-        offset
-            Files to skip in the seeded order (requires *seed*); step it by *limit* to page
-            through all matches without overlap.
+            Makes the sample reproducible: the same seed and filters always return the same files.
         """
         s = self.settings
         filters: dict[str, str | int | None] = {
@@ -119,8 +115,6 @@ class DdplrllDatasetClient:
             "Seed": seed,
         }
         params: dict[str, str | int] = {k: v for k, v in filters.items() if v}
-        if offset is not None:
-            params["Offset"] = offset
 
         url = f"{s.api_base_url.rstrip('/')}/api/collections/query"
 
@@ -154,7 +148,7 @@ class DdplrllDatasetClient:
         """Run the full pipeline:
 
         1. Query the API (``filters`` are passed to :meth:`aquery`, including
-           ``ids``, ``seed`` and ``offset``).
+           ``ids`` and ``seed``).
         2. (Optionally) download all files referenced in ``sc:contentUrl``,
            including audio/video transcriptions. Files recorded in
            ``<output_dir>/downloaded.json`` by an earlier run are not downloaded again.
@@ -441,7 +435,7 @@ def preview_jsonld(jsonld_path: "str | Path") -> None:
         f"\nMatched: {sampling.get('totalMatched')}  "
         f"Returned: {sampling.get('returned')}  "
         f"Random sample: {sampling.get('randomSample')}"
-        + (f"  Seed: {sampling['seed']}  Offset: {sampling.get('offset')}" if sampling.get("seed") else "")
+        + (f"  Seed: {sampling['seed']}" if sampling.get("seed") else "")
     )
 
     for dataset in datasets:

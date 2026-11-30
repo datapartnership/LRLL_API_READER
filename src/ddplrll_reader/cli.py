@@ -95,11 +95,7 @@ def run(
     ] = 30,
     seed: Annotated[
         Optional[str],
-        typer.Option("--seed", "-s", help="Reproducible sample: same seed + filters = same files, same order."),
-    ] = None,
-    offset: Annotated[
-        Optional[int],
-        typer.Option("--offset", help="Skip this many files of the seeded order (needs --seed)."),
+        typer.Option("--seed", "-s", help="Reproducible sample: same seed + filters = same files."),
     ] = None,
     output_dir: Annotated[
         str,
@@ -148,11 +144,8 @@ def run(
         verify_ssl=not no_verify_ssl,
     )
 
-    if offset and not seed:
-        raise typer.BadParameter("--offset needs --seed; without one every run is a new random sample.")
-
     client = DdplrllDatasetClient(settings)
-    jsonld_path = client.run(output_dir=output_dir, download=not no_download, seed=seed, offset=offset)
+    jsonld_path = client.run(output_dir=output_dir, download=not no_download, seed=seed)
 
     console.print(f"\n[bold green]✓[/] JSON-LD saved to [cyan]{jsonld_path}[/]")
 

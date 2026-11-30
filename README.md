@@ -3,7 +3,7 @@
 Python client for the **Low Resource Language Library API**.  
 It does two things:
 
-- **Sample** (`run`): queries `/api/collections/query` for a random sample of up to 100 text, audio, or video files, downloads them (including audio/video transcriptions), and saves a local JSON-LD with rewritten file paths. With `--seed` the sample is reproducible and `--offset` pages through it; see [Choosing which files you get](#choosing-which-files-you-get).
+- **Sample** (`run`): queries `/api/collections/query` for a random sample of up to 100 text, audio, or video files, downloads them (including audio/video transcriptions), and saves a local JSON-LD with rewritten file paths. With `--seed` the sample is reproducible; see [Choosing which files you get](#choosing-which-files-you-get).
 - **Specific files** (`download_files` / `download-files`): downloads exactly the files whose ids you give.
 - **Download whole collections** (`download_collections` / `download-all`): downloads **every** file of each matching audio/video collection as a bundle. See [Downloading whole collections](#downloading-whole-collections).
 
@@ -159,8 +159,7 @@ Options shared by all commands:
 
 | Flag | Default | Description |
 |---|---|---|
-| `--seed`, `-s` | — | Any text. The same seed and filters always return the same files in the same order |
-| `--offset` | — | Skip this many files of the seeded order (needs `--seed`); step it by `--limit` to get the next page |
+| `--seed`, `-s` | — | Any text. The same seed and filters always return the same files |
 | `--media-type`, `-m` | — | `Text`, `Audio`, or `Video` |
 | `--provider`, `-P` | — | Provider name (partial, case-insensitive), e.g. `National Statistics Office` |
 | `--collection-id` | — | Restrict to a single collection |
@@ -169,7 +168,7 @@ Options shared by all commands:
 | `--theme`, `-t` | — | File or collection theme (partial) |
 | `--author`, `-a` | — | Text file author (partial) |
 | `--year`, `-y` | — | Text publication year, or a year inside the collection's coverage |
-| `--limit`, `-l` | `30` | Max file entries (1–100). The API returns a **random sample** of this size; to get everything, use `download-all` |
+| `--limit`, `-l` | `30` | Max file entries (1–100). The API returns a **random sample** of this size; for whole audio/video collections, use `download-all` |
 | `--output`, `-o` | `./output` | Output directory |
 | `--no-download` | off | Save the JSON-LD only; skip downloading files |
 | `--concurrency`, `-c` | `5` | Parallel downloads |
@@ -214,9 +213,8 @@ ddplrll-reader run --api-url https://lrldtmetadataqa.worldbank.org --media-type 
 # Audio in Chichewa, metadata only
 ddplrll-reader run --api-url https://lrldtmetadataqa.worldbank.org --media-type Audio --language nya --no-download
 
-# Reproducible pages: 100 files, then the next 100 (never the same file twice)
-ddplrll-reader run --api-url https://lrldtmetadataqa.worldbank.org --media-type Text --seed projA --limit 100 --offset 0 -o ./text-a
-ddplrll-reader run --api-url https://lrldtmetadataqa.worldbank.org --media-type Text --seed projA --limit 100 --offset 100 -o ./text-a
+# Reproducible sample: the same 50 text files every time
+ddplrll-reader run --api-url https://lrldtmetadataqa.worldbank.org --media-type Text --seed projA --limit 50 -o ./text-a
 
 # Exactly these files
 ddplrll-reader download-files --api-url https://lrldtmetadataqa.worldbank.org --ids-file wanted.txt -o ./picked
@@ -252,9 +250,9 @@ jsonld_path = client.run(provider="National Statistics Office", limit=10)
 print(f"Saved to {jsonld_path}")
 
 # Filters: media_type, collection_id, provider, language, keyword, theme, author, year, limit,
-# plus ids, seed and offset
+# plus ids and seed
 text_path = client.run(media_type="Text", keyword="malaria", year=2024, output_dir="./output/text")
-page_2 = client.run(media_type="Text", seed="projA", limit=100, offset=100, output_dir="./output/text")
+same_again = client.run(media_type="Text", seed="projA", limit=50, output_dir="./output/text")
 
 # Exactly these files (any number; queried in batches of 100)
 picked = client.download_files(["file-1a2b3c4d5e6f7a8b", "file-0f1e2d3c4b5a6978"], output_dir="./output/picked")
@@ -277,7 +275,7 @@ for dataset in response.graph or []:
 
 Every file has a stable id (`@id`, e.g. `file-1a2b3c4d5e6f7a8b`), derived from where it is stored, so the same file has the same id in every response. Use it to tell new files from ones you already have:
 
-- **Reproducible pages.** Without a seed each `run` is a fresh random sample, so runs overlap. With `--seed`, the order is fixed: `--offset 0`, `--offset 100`, `--offset 200`, … with `--limit 100` never repeat a file, and together cover every match. The page past the end returns a "past the last" message. If the catalog is re-seeded with new files in between, they are slotted into the order, so pages can shift; keep the ids you already have (below).
+- **Reproducible samples.** Without a seed each `run` is a fresh random sample. With `--seed`, the same seed and filters return the same files again, so an experiment can be repeated on the same data. A different seed gives a different sample.
 - **Specific files.** `download-files --ids …` fetches exactly those files. Find ids in an earlier `dataset.jsonld`, or list every file of a collection with `GET /api/catalog/collections/{collection id}/files?page=1&pageSize=100`.
 - **What you already have.** `<output>/downloaded.json` lists every file id downloaded into that folder. `run` and `download-files` skip them and log how many were new. That also saves your daily text download allowance: a text file is re-shuffled on every download, so downloading it again gains nothing.
 
@@ -313,7 +311,7 @@ output/nso/
 
 Notes:
 
-- **Text collections are skipped**; the API cannot bundle them. To get all text files of a query, page through it with `run --seed … --offset …` (100 per call), or list a collection's files and use `download-files`. Text downloads count toward a daily per-user limit.
+- **Text collections are skipped**; the API cannot bundle them. Text is only available as samples (`run`, up to 100 files per call) or by id (`download-files`), always with shuffled paragraphs, and text downloads count toward a daily per-user limit.
 - **Bundles can be several GB** and download as a single stream, one collection at a time. Progress is logged every 500 MB.
 - **Re-running is safe.** Collections whose folder already exists are not downloaded again; only their `metadata.jsonld` URLs are rewritten (which also fixes folders downloaded by older versions). An interrupted download restarts that collection from the beginning, because the ZIP is generated on the fly and cannot be resumed.
 - **The access token is checked when each collection's download starts.** If later collections fail with 401, sign in again and re-run; finished collections are skipped.
@@ -365,10 +363,9 @@ All data endpoints need `Authorization: Bearer <access token>`.
 | `year` | Text: publication year. Audio/video: a year inside the collection's coverage |
 | `limit` | 1–100, default 30 (with no filters and no limit: 80% of all files) |
 | `ids` | Comma-separated file ids (max 100): exactly these files |
-| `seed` | Any text: same seed + filters → same files in the same order |
-| `offset` | Skip this many files of the seeded order (requires `seed`) |
+| `seed` | Any text: same seed + filters → the same files |
 
-`samplingInfo` in the response reports `totalMatched`, `returned`, `randomSample`, and `seed`/`offset` when used.
+`samplingInfo` in the response reports `totalMatched`, `returned`, `randomSample`, and `seed` when used.
 
 **Other endpoints**
 

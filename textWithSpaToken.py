@@ -1,5 +1,6 @@
 """Download a small text sample using an LRLL API access token in tokens.json."""
 
+import logging
 from pathlib import Path
 
 from ddplrll_reader import DdplrllDatasetClient, Settings, preview_jsonld, print_token_user
@@ -10,6 +11,7 @@ API_BASE_URL = "https://lrldtmetadataqa.worldbank.org/"
 OUTPUT_DIR = "./output/text"
 
 def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     settings = Settings(
     api_base_url=API_BASE_URL,
     output_dir=OUTPUT_DIR,

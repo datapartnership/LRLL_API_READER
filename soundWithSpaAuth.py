@@ -1,5 +1,7 @@
 """Download a small sound sample after signing in with the Entra SPA browser flow."""
 
+import logging
+
 from ddplrll_reader import (
     DdplrllDatasetClient,
     EntraConfig,
@@ -17,6 +19,7 @@ LIMIT = 2
 
 
 def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     try:
         result = acquire_api_token_spa(EntraConfig())
     except (ValueError, RuntimeError) as exc:

@@ -1,5 +1,7 @@
 """Download a small text sample after signing in with the Entra SPA browser flow."""
 
+import logging
+
 from ddplrll_reader import (
     DdplrllDatasetClient,
     EntraConfig,
@@ -14,6 +16,7 @@ OUTPUT_DIR = "./output/text"
 
 
 def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     try:
         result = acquire_api_token_spa(EntraConfig())
     except (ValueError, RuntimeError) as exc:

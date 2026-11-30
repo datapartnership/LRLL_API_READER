@@ -1,5 +1,7 @@
 """Download a small sound sample after signing in with the Keycloak browser flow."""
 
+import logging
+
 from ddplrll_reader import DdplrllDatasetClient, Settings, preview_jsonld, print_token_user
 from ddplrll_reader.auth import login
 
@@ -17,6 +19,7 @@ CALLBACK_PORT = 5000  # must match a redirect URI registered on the Keycloak cli
 
 
 def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     try:
         # Also saves the access token to tokens.json, so the *Token scripts can reuse it.
         tokens = login(KEYCLOAK_URL, REALM, CLIENT_ID, SCOPES, CALLBACK_PORT, jupyter=False)

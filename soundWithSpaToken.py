@@ -1,5 +1,6 @@
 """Download a small sound sample using an LRLL API access token in tokens.json."""
 
+import logging
 from pathlib import Path
 
 from ddplrll_reader import DdplrllDatasetClient, Settings, preview_jsonld, print_token_user
@@ -13,6 +14,7 @@ LIMIT = 2
 
 
 def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     token_file = Path(__file__).with_name("tokens.json")
     settings = Settings(api_base_url=API_BASE_URL, api_token="", token_file=str(token_file))
     if not settings.auth_token:

@@ -3,6 +3,7 @@
 Run kloakAzure.py (or textWithKeycloakAuth.py) first to create tokens.json.
 """
 
+import logging
 from pathlib import Path
 
 from ddplrll_reader import DdplrllDatasetClient, Settings, preview_jsonld, print_token_user
@@ -12,6 +13,7 @@ OUTPUT_DIR = "./output/text"
 
 
 def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     token_file = Path(__file__).with_name("tokens.json")
     settings = Settings(
         api_base_url=API_BASE_URL,

@@ -5,7 +5,7 @@ It does two things:
 
 - **Sample** (`run`): queries `/api/collections/query` for a random sample of up to 100 text, audio, or video files, downloads them (including audio/video transcriptions), and saves a local JSON-LD with rewritten file paths. With `--seed` the sample is reproducible; see [Choosing which files you get](#choosing-which-files-you-get).
 - **Specific files** (`download_files` / `download-files`): downloads exactly the files whose ids you give.
-- **Download whole collections** (`download_collections` / `download-all`): downloads **every** file of each matching audio/video collection as a bundle. See [Downloading whole collections](#downloading-whole-collections).
+- **Download whole collections** (`download_collections` / `download-all`): downloads each matching audio/video collection as a bundle, with every file in your part of the catalog. See [Downloading whole collections](#downloading-whole-collections) and [Access limits](#access-limits).
 
 The API's parameters are summarised in [API request parameters](#api-request-parameters).
 
@@ -129,7 +129,7 @@ Run an example script from the project root. The `WithSpaToken` examples read
 
 | Script | Query |
 |---|---|
-| `nsoWithSpaToken.py` | **All** audio from the provider `National Statistics Office`, each with its transcript → `output/nso/<collection id>/` (see [Downloading whole collections](#downloading-whole-collections)) |
+| `nsoWithSpaToken.py` | All audio in your part of the catalog from the provider `National Statistics Office`, each with its transcript → `output/nso/<collection id>/` (see [Downloading whole collections](#downloading-whole-collections)) |
 | `soundWithSpaToken.py` | A random sample of 2 audio files in Chichewa (`ny`) from 2026 → `output/sound/` |
 | `soundWithSpaAuth.py` | Browser SPA sign-in, then the same 2-file sound sample → `output/sound/` |
 | `textWithSpaToken.py` | A random sample of 10 text files matching `malaria` → `output/text/` |
@@ -142,7 +142,7 @@ The sound and text scripts save the files to `<output>/files/` and the metadata 
 The CLI has three commands:
 
 - `run` downloads a **random sample** of up to 100 files of any media type.
-- `download-all` downloads **every** file of each matching audio/video collection.
+- `download-all` downloads every file in your part of the catalog from each matching audio/video collection.
 - `health` checks that the API is up.
 
 The CLI defaults to `http://localhost:5000`, so the examples below specify `--api-url`. You can instead export `DDPLRLL_API_BASE_URL=https://lrldtmetadataqa.worldbank.org` in your shell.
@@ -168,7 +168,7 @@ Options shared by all commands:
 | `--theme`, `-t` | — | File or collection theme (partial) |
 | `--author`, `-a` | — | Text file author (partial) |
 | `--year`, `-y` | — | Text publication year, or a year inside the collection's coverage |
-| `--limit`, `-l` | `30` | Max file entries (1–100). The API returns a **random sample** of this size; for whole audio/video collections, use `download-all` |
+| `--limit`, `-l` | `30` | Max file entries (1–100). The API returns a **random sample** of this size from your part of the catalog, and never more than your remaining daily allowance (see [Access limits](#access-limits)); for whole audio/video collections, use `download-all` |
 | `--output`, `-o` | `./output` | Output directory |
 | `--no-download` | off | Save the JSON-LD only; skip downloading files |
 | `--concurrency`, `-c` | `5` | Parallel downloads |
@@ -219,7 +219,7 @@ ddplrll-reader run --api-url https://lrldtmetadataqa.worldbank.org --media-type 
 # Exactly these files
 ddplrll-reader download-files --api-url https://lrldtmetadataqa.worldbank.org --ids-file wanted.txt -o ./picked
 
-# Every audio file from one provider, in full (see "Downloading whole collections")
+# Every audio file in your part of the catalog from one provider (see "Downloading whole collections")
 ddplrll-reader download-all --api-url https://lrldtmetadataqa.worldbank.org \
   --provider "National Statistics Office" --media-type Audio --output ./nso-output
 
@@ -276,15 +276,28 @@ for dataset in response.graph or []:
 Every file has a stable id (`@id`, e.g. `file-1a2b3c4d5e6f7a8b`), derived from where it is stored, so the same file has the same id in every response. Use it to tell new files from ones you already have:
 
 - **Reproducible samples.** Without a seed each `run` is a fresh random sample. With `--seed`, the same seed and filters return the same files again, so an experiment can be repeated on the same data. A different seed gives a different sample.
-- **Specific files.** `download-files --ids …` fetches exactly those files. Find ids in an earlier `dataset.jsonld`, or list every file of a collection with `GET /api/catalog/collections/{collection id}/files?page=1&pageSize=100`.
-- **What you already have.** `<output>/downloaded.json` lists every file id downloaded into that folder. `run` and `download-files` skip them and log how many were new. That also saves your daily text download allowance: a text file is re-shuffled on every download, so downloading it again gains nothing.
+- **Specific files.** `download-files --ids …` fetches exactly those files. Find ids in an earlier `dataset.jsonld`, or list every file of a collection with `GET /api/catalog/collections/{collection id}/files?page=1&pageSize=100` (this lists the whole collection; ids outside your part of the catalog answer 403).
+- **What you already have.** `<output>/downloaded.json` lists every file id downloaded into that folder. `run` and `download-files` skip them and log how many were new. That also saves your daily allowance (see [Access limits](#access-limits)): every download counts again, and a text file is re-shuffled on every download, so downloading it again gains nothing.
+
+## Access limits
+
+The API limits how much of the catalog each user can reach. Admin and Supervisor accounts are exempt.
+
+- **Your fixed part of the catalog.** Each user can only reach a fixed share of the files (80% by default). Which files are yours is decided per file from your user id, so it is the same on every call and does not change when the catalog is refreshed; another user has a different share. Repeated random samples, other seeds, narrow filters and `--ids` all stay inside it, and `totalMatched` counts only your files. Downloading a file outside it (`/api/files/{id}` or its bundle) answers **403**. A transcription belongs to the same part as its audio/video file.
+- **Daily allowance.** Every file you receive counts toward a per-user limit (1000 files per UTC day by default), for text, audio and video alike:
+  - each file entry returned by `/api/collections/query` (so `run` and `query` count the files they list, even before downloading them),
+  - each `/api/files/{id}` download (seeking within an audio/video file with range requests counts once),
+  - each audio/video file in a file or collection bundle (its transcription is free).
+
+  A query returns at most what is left of your allowance. Once it is used up, these endpoints answer **429** with `limit`, `used` and `requested`; try again after midnight UTC. A collection bundle larger than what is left is refused as a whole.
+- Re-downloading a file counts again, so keep your output folders: `run`, `download-files` and `download-all` skip what you already have.
 
 ## Downloading whole collections
 
-`run` and `query` use `/api/collections/query`, which returns a **random sample** of at most 100 files per call; repeated calls overlap and never guarantee a complete set. To download everything, use `download_collections` (or `ddplrll-reader download-all`):
+`run` and `query` use `/api/collections/query`, which returns a **random sample** of at most 100 files per call; repeated calls overlap. To download whole collections, use `download_collections` (or `ddplrll-reader download-all`). Like every endpoint, it only gives you **your part of the catalog** and counts toward your daily allowance (see [Access limits](#access-limits)):
 
 1. It lists every matching collection from the paged catalog (`/api/catalog/collections`).
-2. For each audio/video collection it downloads the bundle ZIP (`/api/collections/{id}/bundle`), which holds **every** media file followed by its transcription, plus a `metadata.jsonld` Croissant document.
+2. For each audio/video collection it downloads the bundle ZIP (`/api/collections/{id}/bundle`), which holds every media file **in your part of the collection**, each followed by its transcription, plus a `metadata.jsonld` Croissant document describing those files.
 3. It extracts the ZIP to `<output>/<collection id>/` and deletes it (pass `keep_zip=True` / `--keep-zip` to keep it).
 4. It rewrites every `sc:contentUrl` in `metadata.jsonld`, including those of nested `ddpv:transcription` objects, from the API URL to the absolute path of the extracted file. Files missing from the bundle keep their API URL.
 
@@ -311,7 +324,9 @@ output/nso/
 
 Notes:
 
-- **Text collections are skipped**; the API cannot bundle them. Text is only available as samples (`run`, up to 100 files per call) or by id (`download-files`), always with shuffled paragraphs, and text downloads count toward a daily per-user limit.
+- **Text collections are skipped**; the API cannot bundle them. Text is only available as samples (`run`, up to 100 files per call) or by id (`download-files`), always with shuffled paragraphs.
+- **Each media file in a bundle counts toward your daily allowance.** A collection with more files (in your part) than you have left is refused with 429: it is logged as failed, the run continues with the next collection and raises an error at the end listing the failures. Re-run the next day; finished collections are skipped. The file count logged for each collection (`items` in the catalog) is the whole collection, not just your part.
+- A collection with none of its files in your part answers 403 and is reported as failed the same way.
 - **Bundles can be several GB** and download as a single stream, one collection at a time. Progress is logged every 500 MB.
 - **Re-running is safe.** Collections whose folder already exists are not downloaded again; only their `metadata.jsonld` URLs are rewritten (which also fixes folders downloaded by older versions). An interrupted download restarts that collection from the beginning, because the ZIP is generated on the fly and cannot be resumed.
 - **The access token is checked when each collection's download starts.** If later collections fail with 401, sign in again and re-run; finished collections are skipped.
@@ -361,11 +376,11 @@ All data endpoints need `Authorization: Bearer <access token>`.
 | `theme` | File or collection theme. Text files only have themes once a tagger has submitted them, so theme filters may match few text files. Audio themes come from the provider's metadata |
 | `author` | Text file author |
 | `year` | Text: publication year. Audio/video: a year inside the collection's coverage |
-| `limit` | 1–100, default 30 (with no filters and no limit: 80% of all files) |
+| `limit` | 1–100, default 30 (with no filters and no limit: 80% of your files). Never more than your remaining daily allowance |
 | `ids` | Comma-separated file ids (max 100): exactly these files |
 | `seed` | Any text: same seed + filters → the same files |
 
-`samplingInfo` in the response reports `totalMatched`, `returned`, `randomSample`, and `seed` when used.
+`samplingInfo` in the response reports `totalMatched` (files matching the filters within your part of the catalog), `returned`, `randomSample`, and `seed` when used. Every returned file counts toward your daily allowance; see [Access limits](#access-limits) for the 403 and 429 responses.
 
 **Other endpoints**
 
@@ -374,9 +389,9 @@ All data endpoints need `Authorization: Bearer <access token>`.
 | `GET /api/catalog/collections` | Collections, paged: `q`, `mediaType`, `language`, `provider`, `theme`, `year`, `page`, `pageSize` (max 50). No token needed |
 | `GET /api/catalog/collections/{id}/files` | Every file of a collection with its id, paged: `q`, `kind` (`Text`/`Audio`/`Video`/`Transcription`), `page`, `pageSize` (max 100) |
 | `GET /api/catalog/collections/facets` | Available filter values |
-| `GET /api/files/{id}` | One file. Text comes as plain text with shuffled paragraphs (counts toward the daily limit); audio/video unchanged |
-| `GET /api/files/{id}/bundle` | An audio/video file and its transcript as a ZIP |
-| `GET /api/collections/{id}/bundle` | A whole audio/video collection as a ZIP (not text) |
+| `GET /api/files/{id}` | One file. Text comes as plain text with shuffled paragraphs; audio/video unchanged. Counts 1 toward the daily allowance; 403 outside your part of the catalog |
+| `GET /api/files/{id}/bundle` | An audio/video file and its transcript as a ZIP. Counts 1; 403 outside your part |
+| `GET /api/collections/{id}/bundle` | Your part of an audio/video collection as a ZIP (not text). Counts 1 per media file; refused (429) if that exceeds what is left |
 
 ## Using with pandas
 

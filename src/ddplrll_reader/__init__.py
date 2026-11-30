@@ -11,13 +11,16 @@ from ddplrll_reader.entra_auth import (
     save_token,
 )
 from ddplrll_reader.entra_spa_auth import acquire_api_token_spa, login_entra_spa
+from ddplrll_reader.token_refresh import TokenExpiredError, log_token_expiry, token_expiry
 
 __all__ = [
     "DdplrllDatasetClient",
     "EntraConfig",
     "Settings",
+    "TokenExpiredError",
     "acquire_api_token",
     "acquire_api_token_spa",
+    "log_token_expiry",
     "login",
     "login_entra",
     "login_entra_spa",
@@ -25,4 +28,5 @@ __all__ = [
     "preview_jsonld",
     "print_token_user",
     "save_token",
+    "token_expiry",
 ]

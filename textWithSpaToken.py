@@ -22,8 +22,9 @@ def main() -> None:
     print_token_user(settings.auth_token)
     path = DdplrllDatasetClient(settings).run(
         media_type="Text",
-        # keyword="malaria",
-         theme="HEALTH",
+        keyword="malaria",
+        # Text files only have themes once a tagger has submitted them, so a theme filter
+        # (e.g. theme="Health") can match few or no text files.
         # author="John Banda",
         limit=10,
         output_dir=OUTPUT_DIR,

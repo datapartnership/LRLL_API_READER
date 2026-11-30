@@ -3,8 +3,11 @@
 Python client for the **Low Resource Language Library API**.  
 It does two things:
 
-- **Sample** (`run`): queries `/api/collections/query` for a random sample of up to 100 text, audio, or video files, downloads them (including audio/video transcriptions), and saves a local JSON-LD with rewritten file paths.
+- **Sample** (`run`): queries `/api/collections/query` for a random sample of up to 100 text, audio, or video files, downloads them (including audio/video transcriptions), and saves a local JSON-LD with rewritten file paths. With `--seed` the sample is reproducible and `--offset` pages through it; see [Choosing which files you get](#choosing-which-files-you-get).
+- **Specific files** (`download_files` / `download-files`): downloads exactly the files whose ids you give.
 - **Download whole collections** (`download_collections` / `download-all`): downloads **every** file of each matching audio/video collection as a bundle. See [Downloading whole collections](#downloading-whole-collections).
+
+The API's parameters are summarised in [API request parameters](#api-request-parameters).
 
 ## Installation
 
@@ -32,7 +35,19 @@ To get the token:
 3. Copy the value of its `Authorization` request header, **without** the `Bearer ` prefix.
 4. Paste it as the `access_token` value in `tokens.json` and save the file.
 
-Do not use an ID token or a Microsoft Graph token. Tokens expire; when requests start failing with `401 Unauthorized`, copy a fresh token and paste it in again. `tokens.json` is git-ignored, so never commit it or share it.
+Easier: in the web app, click **tokens.json** next to your user name. It fetches a fresh token and copies it already formatted as `{"access_token": "..."}`; replace the whole contents of `tokens.json` with it. (**token** copies the bare token.) The button shows until when the token is valid.
+
+Do not use an ID token or a Microsoft Graph token. `tokens.json` is git-ignored, so never commit it or share it.
+
+#### Tokens last about an hour
+
+Access tokens are issued by the World Bank's Microsoft Entra ID and expire after roughly 60–90 minutes; the reader cannot renew them by itself. It helps in three ways:
+
+- At the start of each run it logs until when the token is valid, and warns when less than 10 minutes are left.
+- It reads `tokens.json` again for every request, so you can paste a fresh token while a download is running.
+- When the token has expired or the API answers `401`, it **pauses** and asks you to paste a fresh token into `tokens.json` and press Enter, then carries on. This happens once, even when several downloads are running. In a non-interactive session (no terminal, e.g. a scheduled job) or with `--api-token`, it stops instead with a clear message.
+
+Re-running is cheap: files listed in `<output>/downloaded.json` are not downloaded again (see [Output Structure](#output-structure-run)).
 
 Pasting the token needs no redirect URI, callback port, or `.env` authentication settings. Run commands from the project root so the default `tokens.json` path resolves to the same file. To use a different token for one CLI command, pass `--api-token`.
 
@@ -144,6 +159,8 @@ Options shared by all commands:
 
 | Flag | Default | Description |
 |---|---|---|
+| `--seed`, `-s` | — | Any text. The same seed and filters always return the same files in the same order |
+| `--offset` | — | Skip this many files of the seeded order (needs `--seed`); step it by `--limit` to get the next page |
 | `--media-type`, `-m` | — | `Text`, `Audio`, or `Video` |
 | `--provider`, `-P` | — | Provider name (partial, case-insensitive), e.g. `National Statistics Office` |
 | `--collection-id` | — | Restrict to a single collection |
@@ -158,6 +175,15 @@ Options shared by all commands:
 | `--concurrency`, `-c` | `5` | Parallel downloads |
 | `--file-timeout` | `300` | Max seconds for a single file download |
 | `--verbose`, `-v` | off | Debug logging |
+
+`download-files` options (plus `--output`, `--no-download`, `--concurrency`, `--file-timeout`, `--verbose` as for `run`):
+
+| Flag | Default | Description |
+|---|---|---|
+| `--ids`, `-i` | — | Comma-separated file ids (the `@id` values, e.g. `file-1a2b3c4d5e6f7a8b`) |
+| `--ids-file`, `-f` | — | File with ids, one per line or comma-separated |
+
+Audio/video files come with their transcriptions. Ids are sent in batches of 100 and merged into one `dataset.jsonld`.
 
 `download-all` options:
 
@@ -187,6 +213,13 @@ ddplrll-reader run --api-url https://lrldtmetadataqa.worldbank.org --media-type 
 
 # Audio in Chichewa, metadata only
 ddplrll-reader run --api-url https://lrldtmetadataqa.worldbank.org --media-type Audio --language nya --no-download
+
+# Reproducible pages: 100 files, then the next 100 (never the same file twice)
+ddplrll-reader run --api-url https://lrldtmetadataqa.worldbank.org --media-type Text --seed projA --limit 100 --offset 0 -o ./text-a
+ddplrll-reader run --api-url https://lrldtmetadataqa.worldbank.org --media-type Text --seed projA --limit 100 --offset 100 -o ./text-a
+
+# Exactly these files
+ddplrll-reader download-files --api-url https://lrldtmetadataqa.worldbank.org --ids-file wanted.txt -o ./picked
 
 # Every audio file from one provider, in full (see "Downloading whole collections")
 ddplrll-reader download-all --api-url https://lrldtmetadataqa.worldbank.org \
@@ -218,8 +251,13 @@ client = DdplrllDatasetClient(settings)
 jsonld_path = client.run(provider="National Statistics Office", limit=10)
 print(f"Saved to {jsonld_path}")
 
-# Filters: media_type, collection_id, provider, language, keyword, theme, author, year, limit
+# Filters: media_type, collection_id, provider, language, keyword, theme, author, year, limit,
+# plus ids, seed and offset
 text_path = client.run(media_type="Text", keyword="malaria", year=2024, output_dir="./output/text")
+page_2 = client.run(media_type="Text", seed="projA", limit=100, offset=100, output_dir="./output/text")
+
+# Exactly these files (any number; queried in batches of 100)
+picked = client.download_files(["file-1a2b3c4d5e6f7a8b", "file-0f1e2d3c4b5a6978"], output_dir="./output/picked")
 audio_path = client.run(media_type="Audio", language="nya", limit=20, output_dir="./output/audio")
 
 # Query only (returns raw dict)
@@ -234,6 +272,14 @@ for dataset in response.graph or []:
         if f.ddpv_transcription:
             print(f"    transcription → {f.ddpv_transcription.sc_content_url}")
 ```
+
+## Choosing which files you get
+
+Every file has a stable id (`@id`, e.g. `file-1a2b3c4d5e6f7a8b`), derived from where it is stored, so the same file has the same id in every response. Use it to tell new files from ones you already have:
+
+- **Reproducible pages.** Without a seed each `run` is a fresh random sample, so runs overlap. With `--seed`, the order is fixed: `--offset 0`, `--offset 100`, `--offset 200`, … with `--limit 100` never repeat a file, and together cover every match. The page past the end returns a "past the last" message. If the catalog is re-seeded with new files in between, they are slotted into the order, so pages can shift; keep the ids you already have (below).
+- **Specific files.** `download-files --ids …` fetches exactly those files. Find ids in an earlier `dataset.jsonld`, or list every file of a collection with `GET /api/catalog/collections/{collection id}/files?page=1&pageSize=100`.
+- **What you already have.** `<output>/downloaded.json` lists every file id downloaded into that folder. `run` and `download-files` skip them and log how many were new. That also saves your daily text download allowance: a text file is re-shuffled on every download, so downloading it again gains nothing.
 
 ## Downloading whole collections
 
@@ -267,7 +313,7 @@ output/nso/
 
 Notes:
 
-- **Text collections are skipped**; the API cannot bundle them. `run` can only fetch a random sample of up to 100 text files per call; there is no complete text download in this library yet.
+- **Text collections are skipped**; the API cannot bundle them. To get all text files of a query, page through it with `run --seed … --offset …` (100 per call), or list a collection's files and use `download-files`. Text downloads count toward a daily per-user limit.
 - **Bundles can be several GB** and download as a single stream, one collection at a time. Progress is logged every 500 MB.
 - **Re-running is safe.** Collections whose folder already exists are not downloaded again; only their `metadata.jsonld` URLs are rewritten (which also fixes folders downloaded by older versions). An interrupted download restarts that collection from the beginning, because the ZIP is generated on the fly and cannot be resumed.
 - **The access token is checked when each collection's download starts.** If later collections fail with 401, sign in again and re-run; finished collections are skipped.
@@ -278,13 +324,18 @@ Notes:
 
 ```
 output/
-├── dataset.jsonld          # Croissant JSON-LD with local file paths
+├── dataset.jsonld          # Croissant JSON-LD with local file paths (this run only)
+├── downloaded.json         # every file id downloaded into this folder so far → local path
 └── files/
     ├── 1367_combined_seg0001_151267-152333.wav   # audio file
     ├── 1367_combined_seg0001_151267-152333.txt   # its transcription
     ├── report.txt                                # text file (served as plain text, even for PDFs)
     └── ...
 ```
+
+`dataset.jsonld` describes the latest run; `downloaded.json` accumulates over runs into the same folder. Files listed in it are not downloaded again (delete the entry or the file to force a new download).
+
+The API may write an internal host name into `sc:contentUrl` when it runs behind the World Bank gateway. The reader always downloads from the `--api-url` / `api_base_url` host instead, keeping the rest of the URL.
 
 Files keep their original `sc:name`, so each recording sits next to its transcript. If two files in one download share a name, the second gets its file id appended (e.g. `report-file-1a2b3c4d5e6f7a8b.txt`).
 
@@ -295,6 +346,40 @@ After downloading, each `sc:contentUrl` in the JSON-LD (including those of neste
 →
 "sc:contentUrl": "/Users/you/output/files/report.txt"
 ```
+
+## API request parameters
+
+All data endpoints need `Authorization: Bearer <access token>`.
+
+**`GET /api/collections/query`**: a sample of text, audio or video files as Croissant JSON-LD. Audio/video files include their transcript in `ddpv:transcription` and a `ddpv:bundleUrl`. Filters are optional and combine with AND; text filters ignore case and match any part of the value.
+
+| Parameter | Meaning |
+|---|---|
+| `mediaType` | `Text`, `Audio` or `Video` |
+| `collectionId` | One collection (exact id) |
+| `provider` | Provider name, e.g. `National Statistics Office` |
+| `language` | Language name or code, e.g. `nya` |
+| `keyword` | File or collection keyword |
+| `theme` | File or collection theme. Text files only have themes once a tagger has submitted them, so theme filters may match few text files. Audio themes come from the provider's metadata |
+| `author` | Text file author |
+| `year` | Text: publication year. Audio/video: a year inside the collection's coverage |
+| `limit` | 1–100, default 30 (with no filters and no limit: 80% of all files) |
+| `ids` | Comma-separated file ids (max 100): exactly these files |
+| `seed` | Any text: same seed + filters → same files in the same order |
+| `offset` | Skip this many files of the seeded order (requires `seed`) |
+
+`samplingInfo` in the response reports `totalMatched`, `returned`, `randomSample`, and `seed`/`offset` when used.
+
+**Other endpoints**
+
+| Endpoint | Returns |
+|---|---|
+| `GET /api/catalog/collections` | Collections, paged: `q`, `mediaType`, `language`, `provider`, `theme`, `year`, `page`, `pageSize` (max 50). No token needed |
+| `GET /api/catalog/collections/{id}/files` | Every file of a collection with its id, paged: `q`, `kind` (`Text`/`Audio`/`Video`/`Transcription`), `page`, `pageSize` (max 100) |
+| `GET /api/catalog/collections/facets` | Available filter values |
+| `GET /api/files/{id}` | One file. Text comes as plain text with shuffled paragraphs (counts toward the daily limit); audio/video unchanged |
+| `GET /api/files/{id}/bundle` | An audio/video file and its transcript as a ZIP |
+| `GET /api/collections/{id}/bundle` | A whole audio/video collection as a ZIP (not text) |
 
 ## Using with pandas
 

@@ -15,8 +15,11 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 
 from ddplrll_reader.config import AUTHORIZATION_HEADER
+from ddplrll_reader.token_refresh import TokenExpiredError
 
 logger = logging.getLogger(__name__)
+
+MANIFEST_NAME = "downloaded.json"
 
 
 def _first_present(mapping: dict, *keys: str) -> object | None:
@@ -86,6 +89,59 @@ def _to_http_url(url: str) -> str:
     return urlunsplit(("http", parts.netloc, parts.path, parts.query, parts.fragment))
 
 
+def rebase_url(url: str, api_base_url: str | None) -> str:
+    """Point an API file URL at *api_base_url*.
+
+    The API may write an internal host name into ``sc:contentUrl`` when it sits behind a
+    gateway; the path from ``/api/`` on is still right, so keep it and swap the origin.
+    Non-API URLs and URLs already on that origin are returned unchanged.
+    """
+    if not api_base_url:
+        return url
+    parts = urlsplit(url)
+    base = urlsplit(api_base_url.rstrip("/"))
+    index = parts.path.find("/api/")
+    if index < 0 or (parts.scheme, parts.netloc) == (base.scheme, base.netloc):
+        return url
+    return urlunsplit((base.scheme, base.netloc, base.path + parts.path[index:], parts.query, ""))
+
+
+def load_manifest(output_dir: Path) -> dict[str, str]:
+    """Return ``{file id: absolute local path}`` of files downloaded earlier into *output_dir*.
+
+    Entries whose file no longer exists are dropped.
+    """
+    path = output_dir / MANIFEST_NAME
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("Ignoring unreadable %s: %s", path, exc)
+        return {}
+    files = raw.get("files", {}) if isinstance(raw, dict) else {}
+    manifest = {}
+    for file_id, rel in files.items():
+        local = (output_dir / rel).resolve()
+        if isinstance(file_id, str) and local.is_file():
+            manifest[file_id] = str(local)
+    return manifest
+
+
+def save_manifest(output_dir: Path, manifest: dict[str, str]) -> Path:
+    """Write *manifest* to ``<output_dir>/downloaded.json`` with paths relative to *output_dir*."""
+    output_dir = output_dir.resolve()
+    files = {}
+    for file_id, local in sorted(manifest.items()):
+        try:
+            files[file_id] = Path(local).resolve().relative_to(output_dir).as_posix()
+        except ValueError:
+            files[file_id] = str(local)
+    path = output_dir / MANIFEST_NAME
+    path.write_text(json.dumps({"files": files}, indent=2, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
 def _adjust_for_content_type(dest: Path, content_type: str) -> Path:
     """Text files are served as plain text (even PDFs), so save them as ``.txt``."""
     if content_type.split(";")[0].strip() == "text/plain" and dest.suffix not in {".txt", ".md"}:
@@ -152,6 +208,9 @@ async def download_files_and_rewrite(
     timeout: float = 120.0,
     file_timeout: float = 300.0,
     verify_ssl: bool = True,
+    auth: httpx.Auth | None = None,
+    api_base_url: str | None = None,
+    manifest: dict[str, str] | None = None,
 ) -> dict:
     """Download every referenced file in *data* and return a **copy** with rewritten URLs.
 
@@ -173,6 +232,15 @@ async def download_files_and_rewrite(
         Maximum wall-clock seconds allowed for a *single* file to finish
         downloading end-to-end.  Audio streams that never send EOF will be
         cancelled once this limit is reached.  Default: 300 s.
+    auth
+        httpx auth used instead of *api_token* (e.g. :class:`BearerAuth`, which
+        picks up a fresh token on ``401``).
+    api_base_url
+        When set, file URLs are fetched from this origin instead of the host the
+        API wrote into them (see :func:`rebase_url`).
+    manifest
+        ``{file id: local path}`` of earlier downloads. Listed files that still exist
+        are not downloaded again; new downloads are added to it as they finish.
 
     Returns
     -------
@@ -189,33 +257,49 @@ async def download_files_and_rewrite(
 
     files_dir.mkdir(parents=True, exist_ok=True)
     semaphore = asyncio.Semaphore(max_concurrent)
-    headers = {AUTHORIZATION_HEADER: f"Bearer {api_token}"} if api_token else {}
+    headers = {AUTHORIZATION_HEADER: f"Bearer {api_token}"} if api_token and auth is None else {}
+    manifest = manifest if manifest is not None else {}
 
-    async with httpx.AsyncClient(timeout=timeout, headers=headers, follow_redirects=True, verify=verify_ssl) as client:
-        tasks: list[asyncio.Task] = []
+    async def fetch(file_id: str, url: str, dest: Path) -> Path:
+        path = await asyncio.wait_for(_download_one(client, url, dest, semaphore), timeout=file_timeout)
+        manifest[file_id] = str(path)
+        return path
 
-        used_names: set[str] = set()
+    rebased = False
+    async with httpx.AsyncClient(
+        timeout=timeout, headers=headers, auth=auth, follow_redirects=True, verify=verify_ssl
+    ) as client:
+        tasks: list[asyncio.Future] = []
+
+        # Reserve names of earlier downloads so new files never overwrite them.
+        used_names: set[str] = {Path(p).name.lower() for p in manifest.values()}
         for node in file_nodes:
-            url = _first_present(node, "sc:contentUrl", "scContentUrl")
-            file_id = _first_present(node, "@id", "id") or "unknown"
-            dest = files_dir / _build_destination(str(file_id), node, used_names)
+            original = str(_first_present(node, "sc:contentUrl", "scContentUrl"))
+            url = rebase_url(original, api_base_url)
+            rebased |= url != original
+            file_id = str(_first_present(node, "@id", "id") or "unknown")
 
-            tasks.append(
-                asyncio.create_task(
-                    asyncio.wait_for(
-                        _download_one(client, url, dest, semaphore),
-                        timeout=file_timeout,
-                    )
-                )
-            )
+            if file_id in manifest and Path(manifest[file_id]).is_file():
+                done: asyncio.Future = asyncio.get_running_loop().create_future()
+                done.set_result(Path(manifest[file_id]))
+                tasks.append(done)
+                continue
 
+            dest = files_dir / _build_destination(file_id, node, used_names)
+            tasks.append(asyncio.create_task(fetch(file_id, url, dest)))
+
+        if rebased:
+            logger.info("File URLs point at another host; downloading them from %s instead.", api_base_url)
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
-    # Rewrite URLs for successful downloads
-    succeeded = 0
-    failed = 0
-    for node, res in zip(file_nodes, results):
-        if isinstance(res, BaseException):
+    # Rewrite URLs for downloaded (or previously downloaded) files
+    succeeded = failed = skipped = 0
+    token_error: TokenExpiredError | None = None
+    for node, task, res in zip(file_nodes, tasks, results):
+        if isinstance(res, TokenExpiredError):
+            token_error = res  # reported once below rather than per file
+            failed += 1
+        elif isinstance(res, BaseException):
             logger.error(
                 "Failed to download %s: %s",
                 _first_present(node, "sc:contentUrl", "scContentUrl"),
@@ -227,11 +311,18 @@ async def download_files_and_rewrite(
                 node["sc:contentUrl"] = str(res)
             else:
                 node["scContentUrl"] = str(res)
-            succeeded += 1
+            if isinstance(task, asyncio.Task):
+                succeeded += 1
+            else:
+                skipped += 1
 
+    if token_error is not None:
+        logger.error("%s", token_error)
     logger.info(
-        "Downloads complete: %d succeeded, %d failed out of %d total.",
+        "Downloads complete: %d downloaded, %d already downloaded earlier (skipped), "
+        "%d failed out of %d total.",
         succeeded,
+        skipped,
         failed,
         len(file_nodes),
     )
@@ -317,6 +408,7 @@ async def download_bundle(
     timeout: float = 120.0,
     verify_ssl: bool = True,
     keep_zip: bool = False,
+    auth: httpx.Auth | None = None,
 ) -> Path:
     """Download a collection bundle ZIP from *url* and extract it into *dest_dir*.
 
@@ -329,12 +421,12 @@ async def download_bundle(
     zip_path = dest_dir.with_name(dest_dir.name + ".zip")
     part_path = zip_path.with_name(zip_path.name + ".part")
     dest_dir.parent.mkdir(parents=True, exist_ok=True)
-    headers = {AUTHORIZATION_HEADER: f"Bearer {api_token}"} if api_token else {}
+    headers = {AUTHORIZATION_HEADER: f"Bearer {api_token}"} if api_token and auth is None else {}
 
     if not zip_path.exists():
         logger.info("Downloading bundle %s → %s", url, zip_path)
         async with httpx.AsyncClient(
-            timeout=timeout, headers=headers, follow_redirects=True, verify=verify_ssl
+            timeout=timeout, headers=headers, auth=auth, follow_redirects=True, verify=verify_ssl
         ) as client:
             async with client.stream("GET", url) as resp:
                 resp.raise_for_status()

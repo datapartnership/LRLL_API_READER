@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 from pathlib import Path
@@ -13,11 +14,21 @@ from ddplrll_reader.config import Settings
 from ddplrll_reader.downloader import (
     download_bundle,
     download_files_and_rewrite,
+    load_manifest,
     rewrite_bundle_urls,
+    save_manifest,
 )
 from ddplrll_reader.models import CroissantResponse
+from ddplrll_reader.token_refresh import (
+    BearerAuth,
+    TokenExpiredError,
+    TokenProvider,
+    log_token_expiry,
+)
 
 logger = logging.getLogger(__name__)
+
+MAX_IDS_PER_QUERY = 100
 
 
 class DdplrllDatasetClient:
@@ -30,8 +41,15 @@ class DdplrllDatasetClient:
         which reads from env-vars / ``.env``.
     """
 
-    def __init__(self, settings: Settings | None = None) -> None:
+    def __init__(self, settings: Settings | None = None, *, interactive: bool | None = None) -> None:
         self.settings = settings or Settings()
+        # Reads the token afresh for every request and, in a terminal, asks for a new one
+        # when it expires (see token_refresh); interactive=False fails instead.
+        self.auth = BearerAuth(TokenProvider(self.settings, interactive=interactive))
+
+    def _log_token_expiry(self) -> None:
+        if token := self.settings.auth_token:
+            log_token_expiry(token)
 
     # ── public helpers ────────────────────────────────────────────────
 
@@ -54,6 +72,9 @@ class DdplrllDatasetClient:
         author: str | None = None,
         year: int | None = None,
         limit: int | None = None,
+        ids: list[str] | str | None = None,
+        seed: str | None = None,
+        offset: int | None = None,
     ) -> dict:
         """Query ``/api/collections/query`` asynchronously and return the raw JSON dict.
 
@@ -75,6 +96,13 @@ class DdplrllDatasetClient:
             Text publication year, or a year inside the collection's coverage.
         limit
             Max file entries returned (1-100).
+        ids
+            File ids (``@id`` values, max 100) to return exactly; a list or comma-separated string.
+        seed
+            Makes the sample reproducible: the same seed and filters always give the same order.
+        offset
+            Files to skip in the seeded order (requires *seed*); step it by *limit* to page
+            through all matches without overlap.
         """
         s = self.settings
         filters: dict[str, str | int | None] = {
@@ -86,20 +114,24 @@ class DdplrllDatasetClient:
             "Theme": theme or s.theme,
             "Author": author or s.author,
             "Year": year or s.year,
-            "Limit": limit or s.limit,
+            "Limit": limit or (None if ids else s.limit),
+            "Ids": ",".join(ids) if isinstance(ids, (list, tuple)) else ids,
+            "Seed": seed,
         }
-        params = {k: v for k, v in filters.items() if v}
+        params: dict[str, str | int] = {k: v for k, v in filters.items() if v}
+        if offset is not None:
+            params["Offset"] = offset
 
         url = f"{s.api_base_url.rstrip('/')}/api/collections/query"
-        headers = s.auth_headers
 
         logger.info("GET %s  params=%s", url, params)
 
         async with httpx.AsyncClient(
             timeout=s.request_timeout,
             verify=s.verify_ssl,
+            auth=self.auth,
         ) as client:
-            resp = await client.get(url, params=params, headers=headers)
+            resp = await client.get(url, params=params)
             resp.raise_for_status()
             return resp.json()
 
@@ -121,16 +153,21 @@ class DdplrllDatasetClient:
     ) -> Path:
         """Run the full pipeline:
 
-        1. Query the API (``filters`` are passed to :meth:`aquery`).
+        1. Query the API (``filters`` are passed to :meth:`aquery`, including
+           ``ids``, ``seed`` and ``offset``).
         2. (Optionally) download all files referenced in ``sc:contentUrl``,
-           including audio/video transcriptions.
+           including audio/video transcriptions. Files recorded in
+           ``<output_dir>/downloaded.json`` by an earlier run are not downloaded again.
         3. Rewrite ``sc:contentUrl`` to point to the local files.
         4. Save the resulting JSON-LD document to *output_dir*.
 
         Returns the ``Path`` to the saved JSON-LD file.
         """
+        self._log_token_expiry()
         data = await self.aquery(**filters)
+        return await self._download_and_save(data, output_dir, download)
 
+    async def _download_and_save(self, data: dict, output_dir: str | None, download: bool | None) -> Path:
         out = Path(output_dir or self.settings.output_dir).resolve()
         out.mkdir(parents=True, exist_ok=True)
         files_dir = out / "files"
@@ -141,21 +178,72 @@ class DdplrllDatasetClient:
         if not has_graph:
             logger.warning(data.get("message") or "The API returned no datasets.")
         elif should_download:
-            data = await download_files_and_rewrite(
-                data,
-                files_dir=files_dir,
-                api_token=self.settings.auth_token,
-                max_concurrent=self.settings.max_concurrent_downloads,
-                timeout=self.settings.download_timeout,
-                file_timeout=self.settings.file_download_timeout,
-                verify_ssl=self.settings.verify_ssl,
-            )
+            manifest = load_manifest(out)
+            try:
+                data = await download_files_and_rewrite(
+                    data,
+                    files_dir=files_dir,
+                    auth=self.auth,
+                    api_base_url=self.settings.api_base_url,
+                    manifest=manifest,
+                    max_concurrent=self.settings.max_concurrent_downloads,
+                    timeout=self.settings.download_timeout,
+                    file_timeout=self.settings.file_download_timeout,
+                    verify_ssl=self.settings.verify_ssl,
+                )
+            finally:
+                logger.info("Download record (%d files) → %s", len(manifest), save_manifest(out, manifest))
 
         jsonld_path = out / "dataset.jsonld"
         jsonld_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         logger.info("Saved JSON-LD → %s", jsonld_path)
 
         return jsonld_path
+
+    # ── specific files ───────────────────────────────────────────────
+
+    def download_files(self, ids: list[str], **kwargs) -> Path:
+        """Download specific files by id synchronously.
+
+        Accepts the same arguments as :meth:`adownload_files`.
+        """
+        return asyncio.run(self.adownload_files(ids, **kwargs))
+
+    async def adownload_files(
+        self,
+        ids: list[str],
+        *,
+        output_dir: str | None = None,
+        download: bool | None = None,
+    ) -> Path:
+        """Fetch exactly the files with these ids (``@id`` values from an earlier JSON-LD or
+        from ``/api/catalog/collections/{id}/files``), with their transcriptions.
+
+        Ids are requested in batches of 100 and merged into one ``dataset.jsonld``. Files
+        already recorded in ``<output_dir>/downloaded.json`` are not downloaded again.
+        """
+        wanted = list(dict.fromkeys(i.strip() for i in ids if i and i.strip()))
+        if not wanted:
+            raise ValueError("No file ids given.")
+
+        self._log_token_expiry()
+        responses = [
+            await self.aquery(ids=wanted[i : i + MAX_IDS_PER_QUERY])
+            for i in range(0, len(wanted), MAX_IDS_PER_QUERY)
+        ]
+        data = merge_responses(responses)
+
+        found = {
+            fo.get("@id")
+            for dataset in data.get("@graph", [])
+            for fo in dataset.get("distribution", [])
+        }
+        if missing := [i for i in wanted if i not in found]:
+            logger.warning(
+                "%d id(s) matched no file (unknown, or a transcription id): %s",
+                len(missing), ", ".join(missing[:10]) + (" …" if len(missing) > 10 else ""),
+            )
+        return await self._download_and_save(data, output_dir, download)
 
     # ── whole collections ────────────────────────────────────────────
 
@@ -192,13 +280,11 @@ class DdplrllDatasetClient:
         url = f"{s.api_base_url.rstrip('/')}/api/catalog/collections"
 
         collections: list[dict] = []
-        async with httpx.AsyncClient(timeout=s.request_timeout, verify=s.verify_ssl) as client:
+        async with httpx.AsyncClient(timeout=s.request_timeout, verify=s.verify_ssl, auth=self.auth) as client:
             page = 1
             while True:
                 logger.info("GET %s  params=%s page=%d", url, params, page)
-                resp = await client.get(
-                    url, params={**params, "Page": page, "PageSize": 50}, headers=s.auth_headers
-                )
+                resp = await client.get(url, params={**params, "Page": page, "PageSize": 50})
                 resp.raise_for_status()
                 body = resp.json()
                 collections.extend(body.get("results", []))
@@ -235,6 +321,7 @@ class DdplrllDatasetClient:
         """
         s = self.settings
         out = Path(output_dir or s.output_dir).resolve()
+        self._log_token_expiry()
         collections = await self.alist_collections(**filters)
         if not collections:
             logger.warning("No collections matched %s.", filters)
@@ -264,12 +351,14 @@ class DdplrllDatasetClient:
                     await download_bundle(
                         f"{s.api_base_url.rstrip('/')}/api/collections/{cid}/bundle",
                         dest_dir=dest,
-                        api_token=s.auth_token,
+                        auth=self.auth,
                         timeout=s.download_timeout,
                         verify_ssl=s.verify_ssl,
                         keep_zip=keep_zip,
                     )
                 )
+            except TokenExpiredError:
+                raise  # every remaining collection would fail the same way
             except Exception as exc:  # keep going; report every failure at the end
                 logger.error("Failed to download collection %s: %s", cid, exc)
                 failed.append(cid)
@@ -284,6 +373,40 @@ class DdplrllDatasetClient:
         """Like :meth:`query` but returns a validated Pydantic model."""
         raw = self.query(**filters)
         return CroissantResponse.model_validate(raw)
+
+
+def merge_responses(responses: list[dict]) -> dict:
+    """Combine several ``/api/collections/query`` responses into one document.
+
+    Datasets (collections) that appear in several responses are merged into one node.
+    Responses without a graph (no-match messages) are ignored.
+    """
+    graphs = [r for r in responses if r.get("@graph") or r.get("graph")]
+    if not graphs:
+        return {"message": "None of the requested files were found."}
+
+    merged = copy.deepcopy(graphs[0])
+    merged.pop("graph", None)
+    datasets: dict[str, dict] = {}
+    for response in graphs:
+        for dataset in response.get("@graph") or response.get("graph") or []:
+            key = dataset.get("@id") or dataset.get("sc:name") or str(len(datasets))
+            if key in datasets:
+                datasets[key].setdefault("distribution", []).extend(
+                    copy.deepcopy(dataset.get("distribution", []))
+                )
+            else:
+                datasets[key] = copy.deepcopy(dataset)
+    merged["@graph"] = list(datasets.values())
+
+    returned = sum(len(d.get("distribution", [])) for d in merged["@graph"])
+    merged["samplingInfo"] = {
+        "totalMatched": returned,
+        "limit": returned,
+        "returned": returned,
+        "randomSample": False,
+    }
+    return merged
 
 
 def preview_jsonld(jsonld_path: "str | Path") -> None:
@@ -318,6 +441,7 @@ def preview_jsonld(jsonld_path: "str | Path") -> None:
         f"\nMatched: {sampling.get('totalMatched')}  "
         f"Returned: {sampling.get('returned')}  "
         f"Random sample: {sampling.get('randomSample')}"
+        + (f"  Seed: {sampling['seed']}  Offset: {sampling.get('offset')}" if sampling.get("seed") else "")
     )
 
     for dataset in datasets:
